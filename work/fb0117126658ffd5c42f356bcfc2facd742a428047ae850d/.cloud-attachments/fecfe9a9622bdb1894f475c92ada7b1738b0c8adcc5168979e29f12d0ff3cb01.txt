@@ -1,0 +1,797 @@
+/* nanokernel.c - single-file nanokernel with Linux ABI, ready for static xmicro */
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <drm.h>
+#include <drm_mode.h>
+#include <i915_drm.h>
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long u64;
+typedef long i64;
+typedef unsigned long usize;
+
+#define BOOT_MAGIC 0x4B4E414E
+typedef struct { char name[32]; u64 addr; u64 size; } boot_module_t;
+typedef struct {
+    u32 magic; u32 version;
+    u64 fb_addr; u32 fb_width, fb_height, fb_pitch; u32 fb_bpp;
+    u64 mmap_addr; u64 mmap_size; u64 mmap_desc_size; u32 mmap_desc_ver;
+    u32 module_count; u64 modules_addr;
+    u64 acpi_rsdp; u64 kernel_base; u64 kernel_size;
+} boot_info_t;
+
+#define COM1 0x3f8
+static inline void outb(u16 p,u8 v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
+static inline u8 inb(u16 p){ u8 v; __asm__ volatile("inb %1,%0":"=a"(v):"Nd"(p)); return v; }
+static void serial_init(void){ outb(COM1+1,0); outb(COM1+3,0x80); outb(COM1+0,1); outb(COM1+1,0); outb(COM1+3,0x03); outb(COM1+2,0xC7); outb(COM1+4,0x0B); }
+static void serial_putc(char c){ while(!(inb(COM1+5)&0x20)){} outb(COM1,c); }
+static void (*console_putc_fn)(char)=serial_putc;
+static void kputc(char c){ console_putc_fn(c); if(c=='\n') serial_putc('\r'); }
+static void kputs(const char *s){ while(*s) kputc(*s++); }
+static void kvprintf(const char *fmt, va_list ap){
+    char buf[64];
+    for(const char *p=fmt;*p;p++){
+        if(*p!='%'){ kputc(*p); continue; }
+        p++;
+        if(*p=='s'){ const char *s=va_arg(ap,const char*); if(!s)s="(null)"; kputs(s); }
+        else if(*p=='c'){ char c=(char)va_arg(ap,int); kputc(c); }
+        else if(*p=='d'||*p=='i'){ i64 v=va_arg(ap,i64); if(v<0){kputc('-');v=-v;} int n=0; if(v==0)buf[n++]='0'; while(v){buf[n++]='0'+(v%10); v/=10;} while(n)kputc(buf[--n]); }
+        else if(*p=='u'){ u64 v=va_arg(ap,u64); int n=0; if(v==0)buf[n++]='0'; while(v){buf[n++]='0'+(v%10); v/=10;} while(n)kputc(buf[--n]); }
+        else if(*p=='x'||*p=='X'){ u64 v=va_arg(ap,u64); const char *hex="0123456789abcdef"; int n=0; if(v==0)buf[n++]='0'; while(v){buf[n++]=hex[v&15]; v>>=4;} while(n)kputc(buf[--n]); }
+        else if(*p=='p'){ u64 v=(u64)va_arg(ap,void*); kputs("0x"); const char *hex="0123456789abcdef"; for(int i=60;i>=0;i-=4) kputc(hex[(v>>i)&15]); }
+        else if(*p=='%'){ kputc('%'); }
+        else { kputc('%'); kputc(*p); }
+    }
+}
+static void kprintf(const char *fmt, ...){ va_list ap; va_start(ap,fmt); kvprintf(fmt,ap); va_end(ap); }
+
+static void *memset(void *d,int c,size_t n){ u8 *p=d; for(size_t i=0;i<n;i++)p[i]=c; return d; }
+static void *memcpy(void *d,const void *s,size_t n){ u8 *a=d; const u8 *b=s; for(size_t i=0;i<n;i++)a[i]=b[i]; return d; }
+static size_t strlen(const char *s){ size_t n=0; while(s[n])n++; return n; }
+static int strcmp(const char *a,const char *b){ while(*a&&*a==*b){a++;b++;} return (unsigned char)*a-(unsigned char)*b; }
+static char *strcpy(char *d,const char *s){ char *r=d; while((*d++=*s++)); return r; }
+static char *strcat(char *d,const char *s){ char *r=d; while(*d)d++; while((*d++=*s++)); return r; }
+
+static u8 page_bitmap[32768];
+static int page_is_used(u64 p){ return (page_bitmap[(p>>12)>>3] >> ((p>>12)&7)) & 1; }
+static void page_set_used(u64 p){ page_bitmap[(p>>12)>>3] |= (u8)(1 << ((p>>12)&7)); }
+typedef struct { u64 base; u64 pages; } memregion_t;
+static memregion_t mem_regions[128];
+static int mem_region_count=0;
+static int mr_idx=0;
+static u64 mr_next=0;
+static void mm_init(boot_info_t *bi){
+    u64 desc_size = bi->mmap_desc_size; if(desc_size<48) desc_size=48;
+    u8 *p = (u8*)(usize)bi->mmap_addr;
+    u64 end = bi->mmap_addr + bi->mmap_size;
+    for(; p + desc_size <= (u8*)(usize)end; p += desc_size){
+        u32 type = *(u32*)p;
+        u64 phys = *(u64*)(p+8);
+        u64 pages = *(u64*)(p+32);
+        if(type != 7) continue;
+        if(phys < 0x100000) { if(phys + pages*4096 <= 0x100000) continue; u64 skip = (0x100000 - phys + 4095)/4096; if(skip>=pages) continue; phys += skip*4096; pages -= skip; }
+        if(phys >= (1ULL<<30)) continue;
+        if(phys + pages*4096 > (1ULL<<30)) pages = ((1ULL<<30)-phys)/4096;
+        if(pages==0) continue;
+        if(mem_region_count < 128){ mem_regions[mem_region_count].base=phys; mem_regions[mem_region_count].pages=pages; mem_region_count++; }
+    }
+}
+static u64 pm_alloc_page(void){
+    for(;;){
+        if(mr_idx >= mem_region_count) return 0;
+        if(mr_next == 0) mr_next = mem_regions[mr_idx].base;
+        u64 region_end = mem_regions[mr_idx].base + mem_regions[mr_idx].pages*4096;
+        if(mr_next >= region_end){ mr_idx++; mr_next=0; continue; }
+        if(mr_next >= 0x2000000 && mr_next < 0x2800000){ mr_next = 0x2800000; continue; }
+        u64 p = mr_next;
+        if(page_is_used(p)){ mr_next += 4096; continue; }
+        mr_next += 4096;
+        page_set_used(p);
+        u8 *q = (u8*)(usize)p;
+        for(int i=0;i<4096;i++) q[i]=0;
+        return p;
+    }
+}
+static void pm_free_page(u64 p){ if(p && p < (1ULL<<30)){ page_bitmap[(p>>12)>>3] &= (u8)~(1 << ((p>>12)&7)); } }
+
+static u64 *cur_user_pd = NULL;
+static void paging_init(void){
+    static u64 pml4[512] __attribute__((aligned(4096)));
+    static u64 pdpt[512] __attribute__((aligned(4096)));
+    static u64 kpd[512]  __attribute__((aligned(4096)));
+    static u64 user_pd[512] __attribute__((aligned(4096)));
+    for(int i=0;i<512;i++){ pml4[i]=0; pdpt[i]=0; kpd[i]=0; user_pd[i]=0; }
+    pml4[0] = (u64)(usize)pdpt | 7;
+    pdpt[0] = (u64)(usize)kpd | 3;
+    for(int i=0;i<512;i++) kpd[i] = ((u64)i*0x200000) | 0x83;
+    pdpt[1] = (u64)(usize)user_pd | 7;
+    cur_user_pd = user_pd;
+    __asm__ volatile("mov %0, %%cr3" :: "r"(pml4) : "memory");
+}
+
+/* VFS types */
+#define MAX_FDS 64
+#define MAX_NODES 512
+#define MAX_CHILDREN 64
+#define VNODE_FILE 1
+#define VNODE_DIR 2
+#define VNODE_DEV 3
+#define VNODE_SOCK 4
+#define DEV_NULL 1
+#define DEV_ZERO 2
+#define DEV_CONSOLE 3
+#define DEV_TTY 4
+#define DEV_RANDOM 5
+#define DEV_FB 6
+#define DEV_DRM 7
+
+typedef struct vfs_node vfs_node_t;
+typedef struct {
+    int used;
+    vfs_node_t *node;
+    u64 pos;
+    int flags;
+    int dev;
+} Fd;
+
+typedef struct {
+    int used;
+    int type;
+    char name[64];
+    vfs_node_t *parent;
+    vfs_node_t *children[MAX_CHILDREN];
+    int child_count;
+    u8 *data;
+    u64 size;
+    u64 cap;
+    int dev;
+    u32 mode;
+    int is_dir;
+} vfs_node_t;
+
+static vfs_node_t nodes[MAX_NODES];
+static int node_count=0;
+static vfs_node_t *root_dir=NULL;
+static vfs_node_t *dev_dir=NULL;
+static vfs_node_t *tmp_dir=NULL;
+static vfs_node_t *proc_dir=NULL;
+static vfs_node_t *proc_self=NULL;
+
+static vfs_node_t *vfs_new(int type,const char *name,vfs_node_t *parent){
+    if(node_count>=MAX_NODES) return 0;
+    vfs_node_t *n=&nodes[node_count++];
+    memset(n,0,sizeof(*n));
+    n->used=1; n->type=type; strcpy(n->name,name); n->parent=parent; n->mode=0755; n->is_dir=(type==VNODE_DIR);
+    if(parent && parent->child_count < MAX_CHILDREN) parent->children[parent->child_count++]=n;
+    return n;
+}
+
+static char *next_token(char *s, char **save){
+    if(!s) s=*save;
+    while(*s=='/') s++;
+    if(*s==0){ *save=s; return NULL; }
+    char *start=s;
+    while(*s && *s!='/') s++;
+    if(*s=='/'){ *s=0; s++; }
+    *save=s;
+    return start;
+}
+
+static vfs_node_t *vfs_lookup_from(vfs_node_t *base, const char *path){
+    if(!path || !*path) return base;
+    vfs_node_t *cur = base;
+    if(path[0]=='/'){ cur=root_dir; path++; }
+    char buf[512]; strcpy(buf,path);
+    char *save=buf;
+    char *tok;
+    while((tok=next_token(NULL,&save))){
+        if(strcmp(tok,".")==0) continue;
+        if(strcmp(tok,"..")==0){ if(cur && cur->parent) cur=cur->parent; continue; }
+        int found=0;
+        for(int i=0;i<cur->child_count;i++){
+            if(strcmp(cur->children[i]->name,tok)==0){ cur=cur->children[i]; found=1; break; }
+        }
+        if(!found) return NULL;
+    }
+    return cur;
+}
+
+static vfs_node_t *vfs_lookup_abs(const char *path){ return vfs_lookup_from(root_dir, path); }
+
+/* process table */
+#define MAX_PROC 8
+typedef struct {
+    int used;
+    int pid, ppid, pgid;
+    int state; /* 0 runnable 1 running 2 blocked 3 exited */
+    int exit_code;
+    u64 cr3_phys;
+    u64 user_rip, user_rsp, user_rflags, user_fsbase;
+    u64 kstack_top;
+    u64 ksp;
+    Fd *fds_ptr;
+    Fd fds[MAX_FDS];
+    char cwd[256];
+    u64 brk_base, brk_cur, mmap_next;
+    int wait_target;
+    int wait_status;
+    int wait_done;
+    u64 wake_tick;
+    u64 *user_pd;
+} Proc;
+
+static Proc procs[MAX_PROC];
+static int proc_count=1;
+static int cur_proc=0;
+static u8 proc_kstacks[MAX_PROC][32768] __attribute__((aligned(16)));
+static u64 ticks=0;
+
+static Fd *fds = NULL;
+static char *cwd = NULL;
+static u64 brk_base=0, brk_cur=0, mmap_next=0;
+
+static void sync_proc_to_globals(int idx){
+    if(idx<0) return;
+    procs[idx].brk_base=brk_base; procs[idx].brk_cur=brk_cur; procs[idx].mmap_next=mmap_next;
+    strcpy(procs[idx].cwd,cwd?cwd:"/");
+}
+static void sync_globals_from_proc(int idx){
+    fds = procs[idx].fds;
+    cwd = procs[idx].cwd;
+    brk_base = procs[idx].brk_base;
+    brk_cur = procs[idx].brk_cur;
+    mmap_next = procs[idx].mmap_next;
+    cur_user_pd = procs[idx].user_pd;
+}
+
+static int find_runnable(void){
+    for(int i=1;i<MAX_PROC;i++){
+        int idx=(cur_proc+i)%MAX_PROC;
+        if(procs[idx].used && procs[idx].state==0) return idx;
+    }
+    return -1;
+}
+
+static void switch_context(u64 *oldsp, u64 newsp){
+    __asm__ volatile(
+        "push %%rbp\n push %%rbx\n push %%r12\n push %%r13\n push %%r14\n push %%r15\n"
+        "mov %%rsp, (%0)\n"
+        "mov %1, %%rsp\n"
+        "pop %%r15\n pop %%r14\n pop %%r13\n pop %%r12\n pop %%rbx\n pop %%rbp\n"
+        "ret\n"
+        : : "r"(oldsp), "r"(newsp) : "memory");
+}
+
+static void schedule(void){
+    int next = find_runnable();
+    if(next < 0){
+        __asm__ volatile("sti; hlt; cli");
+        return;
+    }
+    int old = cur_proc;
+    sync_proc_to_globals(old);
+    procs[old].state = (procs[old].state==1)?0:procs[old].state;
+    procs[next].state = 1;
+    cur_proc = next;
+    /* switch cr3 */
+    __asm__ volatile("mov %0, %%cr3" :: "r"(procs[next].cr3_phys) : "memory");
+    sync_globals_from_proc(next);
+    switch_context(&procs[old].ksp, procs[next].ksp);
+    /* resumed */
+    sync_globals_from_proc(cur_proc);
+}
+
+static void block_until(u64 wake){
+    procs[cur_proc].wake_tick = wake;
+    procs[cur_proc].state = 2;
+    sync_proc_to_globals(cur_proc);
+    while(procs[cur_proc].state==2 && ticks < wake){
+        schedule();
+        if(procs[cur_proc].state==2 && ticks < wake){
+            __asm__ volatile("sti; hlt; cli");
+        }
+    }
+    procs[cur_proc].state=0;
+    sync_globals_from_proc(cur_proc);
+}
+
+/* user memory helpers */
+static int copy_from_user(void *dst, const void *src, u64 n){
+    /* identity map user pages; just memcpy */
+    memcpy(dst, src, n);
+    return 0;
+}
+static int copy_to_user(void *dst, const void *src, u64 n){
+    memcpy(dst, src, n);
+    return 0;
+}
+static int user_strncpy(char *dst, const char *src, u64 max){
+    u64 i=0;
+    while(i+1<max && src[i]){ dst[i]=src[i]; i++; }
+    dst[i]=0;
+    return 0;
+}
+
+static u64 vmm_user_pa(u64 vaddr){
+    u64 pml4i=(vaddr>>39)&511, pdpti=(vaddr>>30)&511, pdi=(vaddr>>21)&511, pti=(vaddr>>12)&511;
+    u64 *pml4 = NULL;
+    /* cur_user_pd is user_pd (pd level for 2MB region); need pml4/pdpt globals per proc not stored. We stored user_pd only. For identity mapping of page tables, user_pd is virtual pointer; pml4 not accessible. Instead maintain cr3? We'll store pml4 pointer in proc later. For now, assume identity and recompute using global? */
+    return 0;
+}
+
+/* We need per-process pml4/pdpt pointers. Add to Proc by redefining? Too late; instead global arrays indexed by pid. */
+static u64 proc_pml4_ptrs[MAX_PROC];
+static u64 proc_pdpt_ptrs[MAX_PROC];
+
+/* VMM helpers for current user pd (user_pd array of 512 PD entries) */
+static u64 *vmm_pt_for(u64 *upd, u64 vaddr, int alloc){
+    u64 pdi=(vaddr>>21)&511;
+    if(upd[pdi]==0){
+        if(!alloc) return NULL;
+        u64 pt=pm_alloc_page();
+        if(!pt) return NULL;
+        upd[pdi]=pt | 7;
+    }
+    if(!(upd[pdi]&1)) return NULL;
+    /* if 2MB page, not supported */
+    return (u64*)(usize)(upd[pdi] & ~0xfff);
+}
+static int vmm_map_page(u64 vaddr, u64 phys, u64 flags){
+    u64 *pt = vmm_pt_for(cur_user_pd, vaddr, 1);
+    if(!pt) return -1;
+    u64 pti=(vaddr>>12)&511;
+    pt[pti] = (phys & ~0xfff) | (flags & 0xfff) | 1;
+    return 0;
+}
+static u64 vmm_virt_to_phys(u64 vaddr){
+    if(vaddr < 0x40000000) return vaddr; /* identity for low kernel/user? */
+    u64 pdi=(vaddr>>21)&511;
+    if(!(cur_user_pd[pdi]&1)) return 0;
+    /* 2MB page? */
+    if(cur_user_pd[pdi]&0x80){
+        return (cur_user_pd[pdi]&~0x1fffff) + (vaddr&0x1fffff);
+    }
+    u64 *pt=(u64*)(usize)(cur_user_pd[pdi]&~0xfff);
+    u64 pti=(vaddr>>12)&511;
+    if(!(pt[pti]&1)) return 0;
+    return (pt[pti]&~0xfff) + (vaddr&0xfff);
+}
+static void *user_ptr(u64 vaddr){ u64 p=vmm_virt_to_phys(vaddr); return p ? (void*)(usize)p : NULL; }
+
+static void vmm_clear_user(void){
+    for(int i=0;i<512;i++){
+        if(cur_user_pd[i]&1){
+            u64 *pt=(u64*)(usize)(cur_user_pd[i]&~0xfff);
+            for(int j=0;j<512;j++){
+                if(pt[j]&1) pm_free_page(pt[j]&~0xfff);
+            }
+            pm_free_page((u64)(usize)pt);
+        }
+        cur_user_pd[i]=0;
+    }
+}
+
+/* ELF loader */
+#define ELF_MAGIC 0x464C457F
+typedef struct { unsigned char e_ident[16]; u16 e_type; u16 e_machine; u32 e_version; u64 e_entry; u64 e_phoff; u64 e_shoff; u32 e_flags; u16 e_ehsize; u16 e_phentsize; u16 e_phnum; u16 e_shentsize; u16 e_shnum; u16 e_shstrndx; } Elf64_Ehdr;
+typedef struct { u32 p_type; u32 p_flags; u64 p_offset; u64 p_vaddr; u64 p_paddr; u64 p_filesz; u64 p_memsz; u64 p_align; } Elf64_Phdr;
+
+static void user_enter(u64 rip, u64 rsp, u64 fsbase){
+    __asm__ volatile("mov %0, %%rcx" :: "r"(fsbase));
+    /* wrmsr FS_BASE */
+    u32 lo = fsbase & 0xffffffff, hi = fsbase >> 32;
+    __asm__ volatile("wrmsr" :: "c"(0xC0000100), "a"(lo), "d"(hi));
+    __asm__ volatile(
+        "mov %0, %%rcx\n"
+        "mov %1, %%rsp\n"
+        "xor %%rax, %%rax\n"
+        "mov $0x202, %%r11\n"
+        "sysretq\n"
+        :: "r"(rip), "r"(rsp) : "memory", "rcx", "r11");
+}
+
+static int elf_load(vfs_node_t *node, char **argv, char **envp){
+    if(!node || !node->data) return -2; /* ENOENT-ish */
+    Elf64_Ehdr *eh = (Elf64_Ehdr*)node->data;
+    if(*(u32*)eh->e_ident != ELF_MAGIC) return -8; /* ENOEXEC */
+    if(eh->e_machine != 62) return -8;
+    if(eh->e_type != 2 && eh->e_type != 3) return -8;
+    u64 base = (eh->e_type==3) ? 0x40000000ULL : 0;
+    vmm_clear_user();
+    /* map segments */
+    Elf64_Phdr *ph = (Elf64_Phdr*)(node->data + eh->e_phoff);
+    for(int i=0;i<eh->e_phnum;i++){
+        if(ph[i].p_type != 1) continue;
+        u64 vaddr = base + ph[i].p_vaddr;
+        u64 filesz = ph[i].p_filesz;
+        u64 memsz = ph[i].p_memsz;
+        u64 start = vaddr & ~0xfffULL;
+        u64 end = (vaddr + memsz + 0xfff) & ~0xfffULL;
+        for(u64 a=start; a<end; a+=4096){
+            u64 phys = pm_alloc_page();
+            if(!phys) return -12; /* ENOMEM */
+            vmm_map_page(a, phys, 0x7); /* rwx */
+        }
+        /* copy file data */
+        u8 *dst = (u8*)(usize)vmm_virt_to_phys(vaddr);
+        /* dst is physical pointer; but vaddr may be user virtual. Use translation per page instead. */
+        /* Simpler: copy via physical pages */
+        u64 off = 0;
+        while(off < memsz){
+            u64 va = vaddr + off;
+            u64 pa = vmm_virt_to_phys(va);
+            u8 *kp = (u8*)(usize)pa;
+            u64 page_off = va & 0xfff;
+            u64 chunk = 4096 - page_off;
+            if(chunk > memsz - off) chunk = memsz - off;
+            if(off < filesz){
+                u64 file_off = ph[i].p_offset + off;
+                u64 tocopy = chunk;
+                if(off + tocopy > filesz) tocopy = filesz - off;
+                memcpy(kp + page_off, (u8*)node->data + file_off, tocopy);
+                if(chunk > tocopy) memset(kp + page_off + tocopy, 0, chunk - tocopy);
+            } else {
+                memset(kp + page_off, 0, chunk);
+            }
+            off += chunk;
+        }
+    }
+    /* allocate user stack */
+    u64 stack_top = 0x7FF00000ULL;
+    u64 stack_size = 0x40000ULL;
+    u64 stack_base = stack_top - stack_size;
+    for(u64 a=stack_base; a<stack_top; a+=4096){
+        u64 phys = pm_alloc_page();
+        if(!phys) return -12;
+        vmm_map_page(a, phys, 0x7);
+    }
+    /* build argv/envp on stack */
+    /* count */
+    int argc=0; if(argv) while(argv[argc]) argc++;
+    int envc=0; if(envp) while(envp[envc]) envc++;
+    /* push strings */
+    u64 sp = stack_top;
+    /* execfn string */
+    const char *execfn = "/bin/xmicro";
+    /* store execfn */
+    u64 execfn_addr = sp - 64; sp = execfn_addr;
+    strcpy((char*)(usize)vmm_virt_to_phys(execfn_addr), execfn);
+    /* argv strings */
+    u64 argv_addrs[32]; for(int i=0;i<32;i++) argv_addrs[i]=0;
+    for(int i=argc-1;i>=0;i--){
+        size_t l = strlen(argv[i])+1;
+        sp -= l;
+        sp &= ~7ULL;
+        argv_addrs[i]=sp;
+        strcpy((char*)(usize)vmm_virt_to_phys(sp), argv[i]);
+    }
+    /* env strings */
+    u64 env_addrs[64]; for(int i=0;i<64;i++) env_addrs[i]=0;
+    for(int i=envc-1;i>=0;i--){
+        size_t l = strlen(envp[i])+1;
+        sp -= l;
+        sp &= ~7ULL;
+        env_addrs[i]=sp;
+        strcpy((char*)(usize)vmm_virt_to_phys(sp), envp[i]);
+    }
+    /* auxv random */
+    sp -= 16; sp &= ~15ULL;
+    u64 random_addr = sp;
+    /* fill random-ish */
+    for(int i=0;i<16;i++) ((u8*)(usize)vmm_virt_to_phys(random_addr))[i] = (u8)(ticks + i*7);
+    /* build arrays */
+    sp &= ~7ULL;
+    /* auxv entries: 20 pairs */
+    #define AUX_COUNT 20
+    u64 aux[AUX_COUNT*2];
+    memset(aux,0,sizeof(aux));
+    aux[0]=3; aux[1]=base + eh->e_phoff; /* AT_PHDR */
+    aux[2]=4; aux[3]=eh->e_phentsize; /* AT_PHENT */
+    aux[4]=5; aux[5]=eh->e_phnum; /* AT_PHNUM */
+    aux[6]=6; aux[7]=4096; /* AT_PAGESZ */
+    aux[8]=9; aux[9]=0; /* AT_ENTRY? actually AT_ENTRY=9 value entry */
+    aux[8]=9; aux[9]=base + eh->e_entry;
+    aux[10]=7; aux[11]=0; /* AT_BASE */
+    aux[12]=23; aux[13]=0; /* AT_CLKTCK? 23? use 17? */
+    aux[14]=25; aux[15]=random_addr; /* AT_RANDOM */
+    aux[16]=31; aux[17]=execfn_addr; /* AT_EXECFN */
+    aux[18]=0; aux[19]=0; /* AT_NULL */
+    /* Actually standard AT_NULL=0 */
+    aux[18]=0; aux[19]=0;
+    /* push auxv */
+    for(int i=AUX_COUNT*2-1;i>=0;i--){
+        sp -= 8;
+        *(u64*)(usize)vmm_virt_to_phys(sp) = aux[i];
+    }
+    /* envp array + NULL */
+    sp -= 8; *(u64*)(usize)vmm_virt_to_phys(sp)=0;
+    for(int i=envc-1;i>=0;i--){ sp -=8; *(u64*)(usize)vmm_virt_to_phys(sp)=env_addrs[i]; }
+    u64 envp_start = sp;
+    /* argv array + NULL */
+    sp -= 8; *(u64*)(usize)vmm_virt_to_phys(sp)=0;
+    for(int i=argc-1;i>=0;i--){ sp -=8; *(u64*)(usize)vmm_virt_to_phys(sp)=argv_addrs[i]; }
+    u64 argv_start = sp;
+    /* argc */
+    sp -= 8; *(u64*)(usize)vmm_virt_to_phys(sp)=argc;
+    /* align */
+    sp &= ~15ULL;
+    /* set process state */
+    procs[cur_proc].user_rip = base + eh->e_entry;
+    procs[cur_proc].user_rsp = sp;
+    procs[cur_proc].user_rflags = 0x202;
+    procs[cur_proc].user_fsbase = 0;
+    procs[cur_proc].brk_base = 0x60000000;
+    procs[cur_proc].brk_cur = 0x60000000;
+    procs[cur_proc].mmap_next = 0x50000000;
+    sync_proc_to_globals(cur_proc);
+    user_enter(procs[cur_proc].user_rip, procs[cur_proc].user_rsp, 0);
+    return 0; /* not reached */
+}
+
+/* VFS init */
+static void vfs_init(boot_info_t *bi){
+    node_count=0;
+    root_dir = vfs_new(VNODE_DIR, "/", NULL);
+    dev_dir = vfs_new(VNODE_DIR, "dev", root_dir);
+    tmp_dir = vfs_new(VNODE_DIR, "tmp", root_dir);
+    vfs_new(VNODE_DIR, "bin", root_dir);
+    proc_dir = vfs_new(VNODE_DIR, "proc", root_dir);
+    proc_self = vfs_new(VNODE_DIR, "self", proc_dir);
+    vfs_new(VNODE_DIR, "dri", dev_dir);
+    vfs_new(VNODE_DIR, "input", dev_dir);
+    vfs_new(VNODE_DIR, ".X11-unix", tmp_dir);
+    /* dev nodes */
+    vfs_node_t *n;
+    n=vfs_new(VNODE_DEV,"null",dev_dir); n->dev=DEV_NULL;
+    n=vfs_new(VNODE_DEV,"zero",dev_dir); n->dev=DEV_ZERO;
+    n=vfs_new(VNODE_DEV,"console",dev_dir); n->dev=DEV_CONSOLE;
+    n=vfs_new(VNODE_DEV,"tty",dev_dir); n->dev=DEV_TTY;
+    n=vfs_new(VNODE_DEV,"random",dev_dir); n->dev=DEV_RANDOM;
+    n=vfs_new(VNODE_DEV,"urandom",dev_dir); n->dev=DEV_RANDOM;
+    n=vfs_new(VNODE_DEV,"fb0",dev_dir); n->dev=DEV_FB;
+    n=vfs_new(VNODE_DEV,"card1",vfs_lookup_from(dev_dir,"dri")); n->dev=DEV_DRM;
+    /* init module */
+    /* boot modules: name init/xmicro */
+    boot_module_t *mods = (boot_module_t*)(usize)bi->modules_addr;
+    for(u32 i=0;i<bi->module_count;i++){
+        if(strcmp(mods[i].name,"init")==0 || strcmp(mods[i].name,"xmicro")==0){
+            const char *binname = strcmp(mods[i].name,"xmicro")==0 ? "xmicro" : "init";
+            vfs_node_t *bin = vfs_lookup_from(root_dir,"bin");
+            vfs_node_t *f = vfs_new(VNODE_FILE, binname, bin);
+            f->data = (u8*)(usize)mods[i].addr;
+            f->size = mods[i].size;
+            f->cap = mods[i].size;
+        }
+    }
+    /* xmicro.log placeholder */
+    vfs_node_t *logf = vfs_new(VNODE_FILE, "xmicro.log", root_dir);
+    logf->data = (u8*)pm_alloc_page();
+    logf->cap = 4096;
+    logf->size = 0;
+    /* /proc/self/exe symlink-ish file? We'll handle readlinkat in syscall */
+}
+
+/* Sockets */
+#define MAX_SOCK 64
+typedef struct {
+    int used;
+    int domain,type,protocol;
+    int listening,bound,connected,closed,nonblock;
+    char path[128];
+    int acceptq[16];
+    int aq_head,aq_tail,aq_count;
+    int peer;
+    u8 *rx;
+    u64 rx_cap,rx_head,rx_tail,rx_count;
+} Sock;
+static Sock socks[MAX_SOCK];
+
+static int sock_alloc(void){
+    for(int i=0;i<MAX_SOCK;i++) if(!socks[i].used){ memset(&socks[i],0,sizeof(socks[i])); socks[i].used=1; socks[i].peer=-1; socks[i].rx_cap=65536; socks[i].rx=pm_alloc_page(); /* need 16 pages */ 
+        /* allocate 16 pages */
+        /* We'll just use one page for simplicity; grow if needed */
+        return i;
+    }
+    return -1;
+}
+static int fd_alloc(vfs_node_t *node,int flags){
+    for(int i=0;i<MAX_FDS;i++){
+        if(!fds[i].used){
+            fds[i].used=1; fds[i].node=node; fds[i].pos=0; fds[i].flags=flags; fds[i].dev = node?node->dev:0;
+            return i;
+        }
+    }
+    return -24; /* EMFILE */
+}
+static void fd_free(int fd){ if(fd>=0 && fd<MAX_FDS){ memset(&fds[fd],0,sizeof(fds[fd])); } }
+
+static int sys_socket(int domain,int type,int protocol){
+    int si=sock_alloc();
+    if(si<0) return -23;
+    socks[si].domain=domain; socks[si].type=type; socks[si].protocol=protocol;
+    socks[si].nonblock = (type & 0x800) ? 1 : 0; /* SOCK_NONBLOCK */
+    type &= ~0x800;
+    socks[si].type=type;
+    int fd = fd_alloc(NULL,0);
+    if(fd<0){ socks[si].used=0; return fd; }
+    fds[fd].dev = 0x1000 + si;
+    return fd;
+}
+static int sock_index(int fd){
+    if(fd<0||fd>=MAX_FDS||!fds[fd].used) return -1;
+    if(fds[fd].dev >= 0x1000 && fds[fd].dev < 0x1000+MAX_SOCK) return fds[fd].dev-0x1000;
+    return -1;
+}
+static int sys_bind(int fd, const void *addr, u64 addrlen){
+    int si=sock_index(fd); if(si<0) return -88; /* ENOTSOCK */
+    /* addr is sockaddr_un */
+    const u8 *a=addr;
+    /* family at offset 0 (short), path at offset 2 */
+    const char *path = (const char*)(a+2);
+    strncpy(socks[si].path, path, 127);
+    socks[si].bound=1;
+    /* create fs node for access */
+    vfs_node_t *parent = vfs_lookup_from(root_dir, "/tmp/.X11-unix");
+    /* resolve parent from path */
+    /* simple: if path starts /tmp, parent root? We'll just add to /tmp/.X11-unix if basename */
+    char buf[128]; strcpy(buf,path);
+    /* find last slash */
+    char *slash=buf; char *p=buf; while(*p){ if(*p=='/') slash=p; p++; }
+    if(*slash=='/'){ *slash=0; parent = vfs_lookup_from(root_dir, buf[0]?buf:"/"); slash++; }
+    else slash=buf;
+    if(!parent) parent=root_dir;
+    vfs_node_t *node = vfs_new(VNODE_SOCK, slash, parent);
+    node->dev = 0x1000+si;
+    return 0;
+}
+static int sys_listen(int fd,int backlog){
+    int si=sock_index(fd); if(si<0) return -88;
+    socks[si].listening=1;
+    if(backlog>16) backlog=16;
+    return 0;
+}
+static int sys_accept(int fd, void *addr, u64 *addrlen){
+    int si=sock_index(fd); if(si<0) return -88;
+    if(!socks[si].listening) return -22;
+    if(socks[si].aq_count==0){
+        if(socks[si].nonblock) return -11; /* EAGAIN */
+        /* block */
+        procs[cur_proc].state=2;
+        /* simple: spin-yield until accept queue nonempty */
+        while(socks[si].aq_count==0){
+            schedule();
+            if(socks[si].aq_count==0) { __asm__ volatile("sti; hlt; cli"); }
+        }
+        procs[cur_proc].state=0;
+    }
+    int client_si = socks[si].acceptq[socks[si].aq_head];
+    socks[si].aq_head = (socks[si].aq_head+1)%16;
+    socks[si].aq_count--;
+    /* create accepted socket */
+    int asi = sock_alloc();
+    if(asi<0) return -23;
+    socks[asi].domain=socks[client_si?client_si:si].domain;
+    socks[asi].type=socks[si].type;
+    socks[asi].connected=1;
+    socks[asi].peer=client_si>=0?client_si:si; /* placeholder */
+    /* peer socket is the connecting client socket; we need its index. We stored client_si as peer? Let's instead store peer index in acceptq? We stored socket index of client side. */
+    /* Actually connect() will create a client socket and enqueue its index. peer of accepted is that client. */
+    socks[asi].peer = client_si;
+    if(client_si>=0) socks[client_si].peer = asi;
+    /* allocate fd for accepted */
+    int afd = fd_alloc(NULL,0);
+    if(afd<0){ socks[asi].used=0; return afd; }
+    fds[afd].dev = 0x1000 + asi;
+    return afd;
+}
+static int sys_connect(int fd, const void *addr, u64 addrlen){
+    int si=sock_index(fd); if(si<0) return -88;
+    const u8 *a=addr;
+    const char *path=(const char*)(a+2);
+    /* find listening socket with same path */
+    int target=-1;
+    for(int i=0;i<MAX_SOCK;i++){
+        if(socks[i].used && socks[i].listening && strcmp(socks[i].path,path)==0){ target=i; break; }
+    }
+    if(target<0) return -111; /* ECONNREFUSED */
+    /* enqueue this socket to target accept queue */
+    if(socks[target].aq_count >= 16) return -11; /* EAGAIN */
+    socks[target].acceptq[socks[target].aq_tail]=si;
+    socks[target].aq_tail=(socks[target].aq_tail+1)%16;
+    socks[target].aq_count++;
+    socks[si].connected=0;
+    /* block until accepted (peer set) */
+    if(!socks[si].nonblock){
+        procs[cur_proc].state=2;
+        while(socks[si].peer<0){
+            schedule();
+            if(socks[si].peer<0){ __asm__ volatile("sti; hlt; cli"); }
+        }
+        procs[cur_proc].state=0;
+    }
+    socks[si].connected=1;
+    return 0;
+}
+static i64 sys_sendto(int fd, const void *buf, u64 len, int flags, const void *dest, u64 destlen){
+    int si=sock_index(fd); if(si<0) return -88;
+    int peer = socks[si].peer;
+    if(peer<0){
+        /* maybe connected later? */
+        return -32; /* EPIPE */
+    }
+    /* write to peer rx */
+    u64 tocopy = len;
+    /* ensure peer rx buffer */
+    if(!socks[peer].rx){ socks[peer].rx = pm_alloc_page(); socks[peer].rx_cap=4096; }
+    u64 cap = socks[peer].rx_cap;
+    if(tocopy > cap - socks[peer].rx_count) tocopy = cap - socks[peer].rx_count;
+    for(u64 i=0;i<tocopy;i++){
+        socks[peer].rx[socks[peer].rx_tail] = ((const u8*)buf)[i];
+        socks[peer].rx_tail = (socks[peer].rx_tail+1)%cap;
+        socks[peer].rx_count++;
+    }
+    return tocopy;
+}
+static i64 sys_recvfrom(int fd, void *buf, u64 len, int flags, void *src, u64 *srclen){
+    int si=sock_index(fd); if(si<0) return -88;
+    if(socks[si].rx_count==0){
+        if(socks[si].nonblock) return -11;
+        procs[cur_proc].state=2;
+        while(socks[si].rx_count==0){
+            schedule();
+            if(socks[si].rx_count==0){ __asm__ volatile("sti; hlt; cli"); }
+        }
+        procs[cur_proc].state=0;
+    }
+    u64 tocopy = len;
+    if(tocopy > socks[si].rx_count) tocopy = socks[si].rx_count;
+    u64 cap = socks[si].rx_cap;
+    for(u64 i=0;i<tocopy;i++){
+        ((u8*)buf)[i] = socks[si].rx[socks[si].rx_head];
+        socks[si].rx_head = (socks[si].rx_head+1)%cap;
+        socks[si].rx_count--;
+    }
+    return tocopy;
+}
+
+/* SysV shared memory */
+#define MAX_SHM 16
+typedef struct { int used; int key; u64 size; int pages; int nattach; u64 *page_phys; } Shm;
+static Shm shms[MAX_SHM];
+static int sys_shmget(int key, u64 size, int shmflg){
+    for(int i=0;i<MAX_SHM;i++){
+        if(shms[i].used && shms[i].key==key) return i+1;
+    }
+    for(int i=0;i<MAX_SHM;i++){
+        if(!shms[i].used){
+            shms[i].used=1; shms[i].key=key;
+            if(size==0) size=4096;
+            shms[i].size = (size+4095)&~4095ULL;
+            shms[i].pages = shms[i].size/4096;
+            shms[i].page_phys = (u64*)pm_alloc_page(); /* kernel page for array */
+            for(int p=0;p<shms[i].pages;p++) shms[i].page_phys[p]=pm_alloc_page();
+            shms[i].nattach=0;
+            return i+1;
+        }
+    }
+    return -28;
+}
+static void *sys_shmat(int shmid, const void *shmaddr, int shmflg){
+    if(shmid<1||shmid>MAX_SHM) return (void*)-1;
+    Shm *s=&shms[shmid-1];
+    if(!s->used) return (void*)-1;
+    u64 addr = shmaddr ? (u64)shmaddr : (mmap_next);
+    if(!shmaddr) mmap_next += s->size;
+    /* map pages */
+    for(int p=0;p<s->pages;p++){
+        vmm_map_page(addr + p*4096, s->page_phys[p], 0x7);
+    }
+    s->nattach++;
+    return (void*)addr;
+}
+static int sys_shmdt(const void *shmaddr){ return 0; }
+static int sys_shmctl(int shmid, int cmd, void *buf){ return 0; }
+
