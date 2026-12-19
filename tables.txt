@@ -1,0 +1,309 @@
+Critical conclusionThe supplied nanokernel is not yet a compatible execution environment for this xmicro build. The biggest issue is not simply missing device nodes: the kernel advertises a FreeBSD-style syscall ABI, while xmicro is written and documented as a Linux/POSIX program and links Linux libdrm/libdrm_intel. In addition, the kernel currently lacks the process, socket, signal, PTY, shared-memory, evdev and DRM services on which the program depends.
+Dependency group | What xmicro relies on | Severity
+Linux userspace ABI | Linux ELF/runtime conventions, libc and Linux syscall semantics. The executable is not a freestanding binary. | BLOCKER
+Graphics device | /dev/dri/card1, KMS resource/mode operations, Intel GEM BOs, framebuffer creation, page flips and DRM events. | BLOCKER
+Input device | /dev/input/eventN, Linux input_event records and EVIOCGBIT/EVIOCGABS ioctls. | BLOCKER
+Process model | fork, exec, waitpid, process groups, setsid, signals, independent address spaces and fd inheritance. | BLOCKER
+Local IPC | AF_UNIX stream sockets, bind/listen/accept/connect and readiness notification. | BLOCKER
+PTY and shell | PTY master/slave, controlling TTY, TIOCSCTTY, TIOCSWINSZ and /bin/sh. | BLOCKER for terminal shell
+Shared memory | System V SHM for the MIT-SHM extension and test client. | BLOCKER for enabled MIT-SHM path/test
+Filesystem | Writable /tmp namespace, X socket/lock files, /bin/sh and appendable log files. | BLOCKER / partial
+Time and identity | Monotonic and wall clocks, getpid/getuid/getgid, usleep and local time conversion. | Required
+C runtime / libraries | libc allocation and wrappers, libm, libdrm, libdrm_intel. | BLOCKER
+Do not equate “device node exists” with “device works”A VFS entry named /dev/dri/card1 is not enough. xmicro expects the DRM ioctl ABI, GEM object lifecycle, memory mapping, KMS object model, permissions and event delivery. Similarly, /dev/fb0 is not a substitute for /dev/dri/card1; the current xmicro source never opens /dev/fb0.
+Process | Role | Kernel requirements
+xmicro parent | Probes display, chooses DISPLAY, forks server and four clients, monitors children. | fork/clone, setpgid, waitpid(WNOHANG), kill process group, signals, usleep, environment inheritance.
+Xmicro server child | Owns DRM master attempt, KMS/GEM objects, X11 sockets, evdev fds and central select loop. | Independent address space/fds, open/ioctl/read/poll/select, socket server, VFS create/unlink, signals.
+Terminal client | Connects to X server, creates a PTY, forks shell child and relays terminal bytes. | AF_UNIX connect, PTY master/slave, fork, setsid, TIOCSCTTY, dup2, execve, poll, waitpid, kill.
+Log/status client | X11 client displaying status/test output and wall-clock information. | AF_UNIX client, sockets, clock/time conversion, libc allocation.
+Graphics test clients | Exercise raster, pixmap, drawing and X11 extension operations. | AF_UNIX clients, sockets, memory allocation, event waits; MIT-SHM test uses System V SHM.
+Interactive shell | /bin/sh -i attached to PTY slave. | ELF loader, execve, PTY line discipline, controlling terminal, descriptors 0/1/2, shell runtime.
+Current kernel process model is a fundamental blockernanokernel(2).c has global fds[], cwd, brk state, mmap state and user page tables, rather than a process object per task. The visible syscall exit path halts instead of terminating one process and returning status to a parent. Its ELF loader clears/replaces the one global user mapping. This cannot host the concurrent server/client/shell topology described above.
+Path / namespace | How it is used | Status / details
+/dev/dri/card1 | Direct: open() for display probe and server backend. | Required. Must expose Linux DRM primary-node semantics; open uses O_RDWR and server adds O_NONBLOCK/O_CLOEXEC.
+/dev/input/event0 ... eventN | Direct: constructed in a loop and opened O_RDONLY|O_NONBLOCK|O_CLOEXEC. | Required for keyboard/pointer input. N is bounded by XMICRO_MAX_INPUT_DEVICES.
+/dev/tty | Direct: open() and KDGETMODE/KDSETMODE ioctls. | Best effort. Used to switch the controlling terminal to KD_GRAPHICS and restore the saved mode.
+/tmp | Direct parent directory for X server runtime artifacts. | Required writable temporary namespace; mkdir/chmod support and correct directory semantics needed.
+/tmp/.X11-unix | Direct: mkdir(...,0777), chmod(...,01777). | Required. Sticky, world-searchable directory expected by X11 conventions.
+/tmp/.X11-unix/XN | Direct: pathname AF_UNIX listener and client connection. | Required transport endpoint. Must support filesystem socket nodes and unlink on shutdown.
+/tmp/.X11-unix/XN (abstract namespace) | Linux abstract AF_UNIX address attempted by server. | Optional extra endpoint; failure is tolerated if pathname listener works.
+/tmp/.XN-lock | Direct: existence check and O_CREAT|O_EXCL lock file. | Required display reservation; stores server PID and is removed on exit.
+/bin/sh | Direct through execl("/bin/sh",...). | Required for interactive terminal shell. Must be an executable compatible with the selected userspace ABI.
+/dev/ptmx | Indirect via posix_openpt(). | Expected conventional Linux PTY master allocation path; not hard-coded in xmicro.
+/dev/pts/N | Indirect via ptsname(), then open() in shell child. | PTY slave namespace must be mounted/implemented; path is runtime-selected.
+xmicro.log | Direct fopen(...,"a") relative to current directory. | Optional diagnostic file; requires writable CWD. Failure is silently tolerated.
+xmicro.err | Direct fopen(...,"a") relative to current directory. | Optional error/debug file; failure is silently tolerated.
+/etc/localtime or zoneinfo | Possible libc lookup for localtime_r(). | Indirect and libc-dependent. Needed for correct local-time display; UTC fallback may be acceptable for initial bring-up.
+API family | Where used | Kernel behavior needed | Priority
+open / close | open DRM, tty, evdev, lock file, PTY slave; close all fds | File lookup, flags, permissions, fd allocation/release, close-on-exec. | P0
+read / write | DRM events, evdev events, PTY bytes, socket streams, lock file; libdrm/libc | Byte-stream semantics, partial I/O, EOF, EAGAIN, EINTR, user-copy validation. | P0
+ioctl | KDGETMODE, KDSETMODE, EVIOCGBIT, EVIOCGABS, TIOCSCTTY, TIOCSWINSZ; libdrm DRM ioctls | Device-specific control ABI with exact structures, constants and permissions. | P0
+fcntl | F_SETFL O_NONBLOCK on listener and accepted sockets | Descriptor flags, mutable status flags, per-open-file-description semantics. | P0
+poll | DRM flip wait, X11 client waits, PTY relay loop | Readiness, timeout, EINTR, HUP/ERR and nonblocking integration. | P0
+select | Main server event loop over listeners, clients, input devices and DRM fd | fd_set-compatible readiness, timeout update policy and descriptor limits. | P0
+socket/bind/listen/accept/connect | AF_UNIX SOCK_STREAM server and clients | Local stream sockets, backlog, accept queue, pathname namespace, connection errors. | P0
+send / recv | X11 protocol server stream I/O | Partial transfers, EAGAIN/EWOULDBLOCK, EINTR, MSG_NOSIGNAL and EOF handling. | P0
+unlink / mkdir / chmod / access | X11 socket/lock namespace and display-number probing | Directory operations, atomic creation, mode bits, sticky bit and F_OK. | P0
+fork / _exit | Parent spawns server and four clients; terminal app spawns a shell | True independent child execution, fd inheritance, copy-on-write or equivalent address spaces. | P0
+exec family / execve | execl launches /bin/sh -i | Replace process image, argv/envp copy, executable lookup and dynamic loader. | P0
+waitpid | Parent supervises children; terminal waits for shell | WNOHANG, status encoding, zombie/reap semantics, EINTR. | P0
+kill / signals | SIGTERM/SIGKILL group shutdown, SIGHUP shell shutdown, SIGUSR1 snapshot, SIGPIPE ignored | Signal actions, pending state, delivery, masks, group targeting and uncatchable SIGKILL. | P0
+setpgid / setsid | Create process groups; establish new session for shell | Session/process-group objects, permissions and terminal association. | P0
+dup2 | Attach PTY slave to stdin/stdout/stderr | Duplicate fd semantics and close-on-exec rules. | P0
+shmget / shmat / shmdt / shmctl | MIT-SHM server and extension regression test | SysV SHM IDs, permissions, attach in multiple address spaces, IPC_STAT and IPC_RMID. | P1
+clock_gettime | CLOCK_MONOTONIC for elapsed timing / frame performance | Monotonic nanosecond clock; must not jump with wall-clock adjustments. | P1
+gettimeofday / time | X event timestamps and wall-clock display | Realtime clock and timeval/time_t ABI. | P1
+usleep | Server-ready retry, stop grace period and parent supervisor sleep | Interruptible relative delay with adequate timer resolution. | P1
+getpid / getuid / getgid | PID lock file and MIT-SHM query reply credentials | Correct per-process identity values. | P1
+getenv / setenv | XMICRO_DEBUG, DISPLAY, TERM and COLORTERM | User-space environment inherited across fork and supplied to execve. | P1
+malloc/calloc/realloc/free | Server objects, font data, protocol buffers and clients | Reliable allocator backed by working brk/mmap; reclaim and per-process accounting. | P1
+fopen/fwrite/fclose | Logging to xmicro.log and xmicro.err | Regular file I/O, append flag, stdio buffering and close/flush. | P2
+localtime_r / strftime | Human-readable time in status client | C library time conversion and timezone rules. | P2
+exit | OOM path and normal process termination in C runtime | Per-process termination and status delivery; must not halt entire kernel. | P0
+This is the first compatibility decision to resolveThe nanokernel source identifies itself as an “x86_64 FreeBSD-ABI nanokernel”. Its dispatcher uses the FreeBSD amd64 syscall number set for many operations, uses a carry-flag error convention, and returns FreeBSD-style uname strings. xmicro is documented with a Linux compiler command and Linux-specific headers and libraries. A Linux/glibc binary cannot safely run on this dispatcher just because some syscall numbers happen to overlap.
+Dispatcher number | Current action in nanokernel | Observation
+1 | sys_exit() | FreeBSD-style exit number; current function halts the kernel after logging.
+3 / 4 / 5 / 6 | read / write / open / close | FreeBSD numbering. Linux x86-64 uses read=0, write=1, open=2, close=3.
+7 | Returns ENOSYS; comment says wait4 | Critical: no wait4/waitpid implementation.
+9 / 10 | Returns ENOSYS | FreeBSD link/unlink number range; no unlink service.
+12 | chdir | FreeBSD number; xmicro does not directly call chdir in the server logic, but shells/libc can.
+17 | brk | Basic heap extension exists, but it is a single global address space allocator.
+20 / 24 / 25 / 39 / 43 / 47 | getpid / uid / euid / ppid / egid / gid | Identity values are constants or placeholders, not real process credentials.
+33 | access | Lookup-based access; permission checking is effectively not implemented.
+54 | Returns ENOTTY; comment says ioctl | The ioctl syscall entry is present only as an ENOTTY stub.
+59 | execve path enters elf_load() | No true process-image lifecycle, dynamic interpreter or robust argv/envp copy.
+60 | Returns zero; comment says umask | Stub only; no stored umask state.
+73 / 74 | munmap / mprotect | munmap clears PTEs; mprotect is a no-op success.
+164 | uname | Returns FreeBSD identity strings.
+232 / 240 / 331 | clock_gettime / nanosleep / sched_yield | Basic timer-based functions; clock id is ignored; yield does not schedule another task.
+477 / 478 | mmap / lseek | FreeBSD syscall numbering; map behavior is rudimentary and lseek uses the global fd table.
+Operation | Linux x86-64 number | nanokernel dispatch entry | Result if a Linux binary calls it
+read | 0 | No case 0 | ENOSYS/default
+write | 1 | sys_exit | Wrong operation: a Linux write may be treated as kernel exit
+open | 2 | No case 2 | ENOSYS/default
+close | 3 | sys_read | Wrong operation
+ioctl | 16 | No case 16 | ENOSYS/default; FreeBSD 54 is an ENOTTY stub
+mmap | 9 | ENOSYS at 9; mmap at 477 | ENOSYS for Linux call
+munmap | 11 | No case 11; munmap at 73 | ENOSYS for Linux call
+mprotect | 10 | ENOSYS at 10; mprotect at 74 | ENOSYS for Linux call
+clock_gettime | 228 | No case 228; clock at 232 | ENOSYS for Linux call
+nanosleep | 35 | No case 35; sleep at 240 | ENOSYS for Linux call
+execve | 59 | execve-like path at 59 | Number overlaps, but implementation semantics are incomplete
+exit | 60 | Returns 0 as umask | Wrong operation; process will not exit correctly
+getpid | 39 | sys_getppid | Wrong identity call
+High-risk collisionLinux syscall 1 is write(), while the supplied dispatcher treats syscall 1 as exit(). A Linux xmicro binary making its first write() can therefore trigger the kernel exit path rather than write to a descriptor. This is a fatal ABI mismatch, not a missing convenience wrapper.
+Option | Work required | Assessment
+A. Implement Linux x86-64 ABI | Linux syscall numbering, negative errno returns, Linux signal frames, Linux ELF process startup, Linux file flag values, Linux ioctl ABI, Linux libc/dynamic loader support. Then add the device/IPC subsystems. | Necessary to run the present Linux/glibc build with minimal source changes. Very large OS compatibility scope.
+B. Port xmicro to a native nanokernel API | Replace direct Linux evdev/DRM/KD/PTY/SHM/socket dependencies with native APIs or compatibility shims; compile against a libc/runtime targeting the kernel’s chosen ABI. | Likely the most controllable path if the goal is a first desktop on this prototype kernel.
+C. Build a FreeBSD-targeted userspace | Use a compatible FreeBSD ABI toolchain/runtime and provide the matching DRM, Intel GEM, evdev-equivalent and PTY environment. | Does not automatically solve Linux-specific device interfaces and libraries; not a simple compiler switch.
+Userspace API | What it means to the kernel | Kernel driver/device obligation
+drmModeGetResources | Enumerate connectors, encoders, CRTCs and framebuffers. | Return valid KMS resource IDs and ownership/state information.
+drmModeGetConnector / GetEncoder | Discover connection status, available modes and compatible CRTC route. | Expose connector detection, modes and encoder routing for the selected GPU.
+drmModeGetCrtc / SetCrtc | Read and change active display pipeline. | Validate mode, framebuffer, connector/CRTC combination and permissions; preserve/restore state.
+drmSetMaster / drmDropMaster | Acquire/release legacy DRM modesetting mastership. | Enforce DRM master ownership and prevent competing display servers.
+drm_intel_bufmgr_gem_init | Initialize Intel GEM object manager. | Provide i915 GEM ioctls and memory accounting/handles.
+drm_intel_bo_alloc | Allocate scanout-capable GPU memory object. | Allocate GEM object with requested size/alignment; keep object lifetime and kernel handle.
+drm_intel_bo_flink | Export a GEM object through a flink name/handle. | Support GEM flink namespace and sharing semantics required by old libdrm_intel.
+drm_intel_gem_bo_map_gtt | Map GEM BO into userspace through GTT aperture/mapping mechanism. | Provide mmap/ioctl-backed CPU mapping, cache coherency and correct mapping lifetime.
+drmModeAddFB / RmFB | Register/remove a scanout framebuffer around GEM handle. | Validate width, height, depth, bpp, pitch, format and GEM object size.
+drmModePageFlip | Schedule next framebuffer for a CRTC, request event. | Perform vblank-synchronized flip or return meaningful error; queue completion event.
+DRM fd read + poll | Consume asynchronous page-flip completion events. | Mark fd readable when events arrive; read complete DRM event records.
+drm_intel_gem_bo_unmap_gtt / unreference | Unmap and release BO objects. | Tear down VM mappings and reclaim object resources when no longer referenced.
+Input operation | Source behavior | Required kernel behavior
+EVIOCGBIT(0) | Query top-level event classes. | Return a bitset identifying EV_KEY, EV_REL and EV_ABS support.
+EVIOCGBIT(EV_KEY) | Query key/button codes. | Return supported key/button bitset, including evidence such as KEY_A or KEY_ENTER.
+EVIOCGBIT(EV_REL) | Query relative axes. | Return REL_X/REL_Y and wheel code capabilities.
+EVIOCGBIT(EV_ABS) | Query absolute axes. | Return ABS_X/ABS_Y and other supported codes.
+EVIOCGABS(ABS_X/Y) | Read absolute axis minimum/maximum/current/fuzz/flat/resolution. | Return struct input_absinfo-compatible data.
+read(struct input_event[]) | Read batched input event structures. | Queue timestamped event records and return integral record batches; nonblocking read returns EAGAIN when empty.
+EV_KEY | Translate key press/release and mouse buttons. | Deliver event code, value and event ordering.
+EV_REL | Translate REL_X/REL_Y and wheel axes. | Deliver relative deltas.
+EV_ABS | Scale absolute coordinates into screen coordinates. | Deliver raw axis values and SYN_REPORT frame boundary.
+EV_SYN/SYN_REPORT | Commit the collected absolute/relative pointer update. | Preserve event packet ordering and SYN_REPORT separators.
+Device-node shape requiredThe input subsystem must provide an event-device interface, not just keyboard bytes on /dev/tty. It needs capability-query ioctls, absolute-axis metadata, timestamped records, nonblocking queues, and stable device enumeration. A kernel-native input queue can replace evdev, but xmicro’s input backend must then be adapted.
+SysV API | Purpose | Kernel implementation requirements
+shmget(key,size,flags) | Allocate or locate a shared-memory segment; IPC_PRIVATE creates a new one. | Segment-ID table, size limits, permission checks, IPC_CREAT/IPC_PRIVATE semantics and lifetime.
+shmat(id,addr,flags) | Map segment pages into calling process; SHM_RDONLY is supported. | Same physical backing visible in multiple independent page tables; alignment, placement, rights and mapping tracking.
+shmdt(addr) | Detach a mapping from current process. | Remove mapping only from caller; preserve segment while other attachments/references exist.
+shmctl(id,IPC_STAT,&ds) | Read segment metadata including shm_segsz. | Correct struct shmid_ds layout for ABI and valid segment-size information.
+shmctl(id,IPC_RMID,NULL) | Mark the segment for removal. | Deferred deletion/lifetime rules until attachments are gone.
+Shared memory requires real multi-process memory managementxmicro’s MIT-SHM client and server must map the same segment into different processes. The current nanokernel has a single global user_pd mapping and no process-specific address spaces or SysV segment manager. Its basic mmap implementation creates pages for one address space; it does not provide cross-process shared mappings.
+Operation | Required behavior
+posix_openpt | Allocate PTY master; standard Linux libc normally obtains it through the PTY multiplexer (/dev/ptmx).
+grantpt / unlockpt | Make corresponding slave available with appropriate ownership/permissions and unlock semantics.
+ptsname | Return a valid slave path, normally /dev/pts/N, which can be opened by the shell child.
+PTY master read/write | Transfer terminal input/output bytes between Xmicro and the shell. Nonblocking master must report EAGAIN when empty.
+setsid | Create a new session and process group for the shell leader; no inherited controlling terminal.
+TIOCSCTTY | Assign opened slave as the controlling terminal for the new session.
+dup2 | Make PTY slave the child’s stdin, stdout and stderr; correct close and reference semantics.
+TIOCSWINSZ | Set rows and columns on PTY master so the shell/foreground process sees terminal geometry changes.
+SIGHUP / SIGTERM / SIGKILL | Deliver hangup/termination when terminal closes; reap shell with waitpid.
+PTY line discipline | Provide terminal-compatible input/output processing, canonical/echo behavior, control characters and foreground process-group behavior suitable for an interactive shell.
+Primitive | Required semantics in this program
+fork | Parent and child continue independently. Child receives a coherent address-space snapshot and inherited descriptors; later memory writes are isolated.
+_exit | Terminate only the calling process without running parent cleanup handlers; preserve exit status for parent.
+execve / execl | Replace current image, load executable and dynamic interpreter, construct stack, argv/envp and auxiliary vector, close FD_CLOEXEC descriptors.
+waitpid(...,WNOHANG) | Observe child exit without blocking; encode exit status; reap terminated process.
+kill(pid,SIG...) | Target one process; negative PID targets a process group. SIGKILL is uncatchable.
+setpgid | Create process groups for server/client isolation and group termination.
+setsid | Create a session for terminal shell and establish controlling-tty eligibility.
+signal | Install SIGINT/SIGTERM/SIGPIPE/SIGUSR1 handlers and ignore dispositions.
+getpid | Write the process ID into the X server lock file.
+Runtime feature | Why needed
+ELF64 x86-64 ET_EXEC/ET_DYN | Load executable segments with proper virtual addresses, alignment and permissions.
+PT_INTERP / dynamic linker | Load the ELF interpreter (commonly the platform dynamic loader) and transfer control to it before the program entry.
+PT_DYNAMIC relocations | Support dynamic symbols, relocations, PLT/GOT and shared-library dependencies.
+Shared library loader | Resolve libc, libm, libdrm, libdrm_intel and their own runtime dependencies.
+Initial stack / argc argv envp | Construct ABI-conforming stack layout and provide environment strings inherited from parent.
+Auxiliary vector (auxv) | Provide entries such as page size, program headers, entry point, credentials and platform metadata expected by runtime loader.
+TLS / FS base | Support thread-local storage and libc runtime state; even a single-threaded C runtime can rely on TLS.
+Signal trampoline / vDSO or syscall fallback | Provide required signal return and efficient time calls; a vDSO is optional only if libc can safely fall back to syscalls.
+Memory protection and page faults | Enforce executable/read/write permissions and handle valid faults; the current ISR halts on exceptions.
+Per-process brk/mmap | Supply growth, deallocation, file mapping and allocator backing with independent maps.
+Current ELF loader is not a full hosted-process loaderThe supplied elf_load() checks basic ELF64 identity, maps PT_LOAD segments and creates a stack, but the visible implementation does not process PT_INTERP, dynamic relocations, shared libraries, auxv, TLS or per-process page tables. It also clears the one global user mapping for each load. This is adequate only for a very constrained freestanding/static user image, not the current dynamically linked Linux desktop binary.
+Feature | xmicro use | Expected kernel/OS contract
+CLOCK_MONOTONIC | Elapsed time and FPS/performance measurement. | Never moves backwards; high-resolution timespec; monotonic across wall-clock changes.
+gettimeofday | X event timestamps generated by server. | Wall-clock timeval, microsecond fraction and consistent epoch semantics.
+time(NULL) | Status window’s human-readable time. | Seconds since Unix epoch for the selected Linux userspace ABI.
+localtime_r / strftime | Format date/time string. | libc timezone data/conversion support; thread-safe broken-down time structure.
+usleep | Retry loops and shutdown grace periods. | Timer-backed relative sleep; should wake at/after requested delay and handle signals.
+getpid | PID in lock file. | Unique process ID while alive; process hierarchy support.
+getuid/getgid | Report MIT-SHM ownership in X11 QueryVersion reply. | Stable real UID/GID values and ABI-compatible types.
+open permissions | DRM, evdev, tty, lock and temporary files. | Credential checks, device-node mode/owner/group, privileged DRM master policy.
+environment | DISPLAY, XMICRO_DEBUG, TERM, COLORTERM. | Process environment copied on fork and passed to execve; setenv/getenv in libc.
+stdio | Append xmicro.log and xmicro.err. | Working directory, file create/append and regular read/write/close services.
+Subsystem | What is visibly present | Limitations relevant to xmicro
+Boot information | Framebuffer metadata, memory map, module list, ACPI pointer and kernel range in boot_info_t. | This is boot-time metadata, not a runtime DRM device interface.
+Physical memory | Memory map scan, region list, page bitmap and page allocator. | Allocator scans only low physical memory under 1 GiB and reserves a hard-coded range; not a general VM manager.
+Paging | PML4/PDPT/page-directory structures and user mapping helpers. | One global user page table; no address-space object or process CR3 switch.
+Ring 3 transition | GDT, TSS, IDT, syscall MSRs, syscall stack and iretq user entry. | Single global syscall state and stack; no per-CPU/per-task execution context.
+VFS | In-memory tree and lookup for /, /dev, /bin, /tmp, /etc and /proc. | No general mount system, file operations table, unlink/mkdir/chmod implementation or socket node type.
+Pseudo-devices | null, zero, console, tty, random and fb0 nodes. | No DRM card, evdev event device or PTY devices; fb0 operation not implemented as a full framebuffer ABI.
+File descriptors | 32-entry global Fd array. | Not per-process; no fork inheritance, fd reference counts, socket/TTY/device op tables or close-on-exec.
+User memory copy | copy_from_user/copy_to_user helpers. | Checks only current global mapping; no page fault recovery or process-specific translation.
+ELF loader | Basic ELF64 x86-64 segment loader and initial user stack. | No dynamic loader, shared objects, relocations, auxv, TLS or independent process image lifecycle.
+Timer/interrupts | PIT-based ticks, PIC/IDT/ISR and interrupt dispatch. | A timer tick counter is not a scheduler, realtime clock or interruptible wait queue.
+Path | Creation in source | Observed behavior / caveat
+/ | Root VN_DIR node, mode 0755. | In-memory root only.
+/dev | Directory. | Children below are pseudo-device nodes.
+/dev/null | DEV_NULL. | Writes discarded; reads return EOF.
+/dev/zero | DEV_ZERO. | Reads copy zero-filled bytes.
+/dev/console | DEV_CONSOLE. | Writes go through kputc/serial output; reads return 0.
+/dev/tty | DEV_CONSOLE. | Same console device type, not a real terminal/session implementation.
+/dev/random | DEV_RANDOM. | Read bytes are a simple ticks/index-derived pattern, not a cryptographic random source.
+/dev/fb0 | DEV_FB0. | Node exists, but no framebuffer mmap/ioctl/present implementation appears in these read/write paths.
+/bin | Directory. | Boot modules are inserted as read-only file nodes using the module names.
+/tmp | Directory. | Created but no general writable filesystem implementation is shown.
+/etc | Directory with motd file. | motd is a literal-backed read-only file.
+/proc | Directory only. | No procfs process/device/status entries are created in the visible init path.
+Helper | Current behavior | Missing semantics for xmicro
+sys_open | Copies path from user memory, resolves VFS node, allocates global fd; simplistic O_CREAT/O_TRUNC handling. | Correct parent-directory create, full Linux/FreeBSD flags, O_APPEND, O_CLOEXEC, O_NONBLOCK, permissions, device open ops.
+sys_read | Reads in-memory file or pseudo-devices; console returns EOF. | Socket/PTY/evdev/DRM queues, blocking waits, nonblocking EAGAIN, event structures.
+sys_write | Writes console or in-memory file; null discarded. | Socket send semantics, device-specific write operations, append/open-file descriptions.
+sys_close | Marks global fd slot unused. | Per-process refs, resource cleanup, fd sharing and device-specific close.
+sys_lseek | Changes one fd offset using file size. | Correct ABI flags/numbers; only meaningful for seekable file objects.
+sys_access | Checks whether VFS node exists. | Permission bits and effective UID/GID evaluation.
+sys_chdir | Changes one global cwd after checking directory. | Per-process cwd and inherited/copied cwd on fork.
+sys_mmap | Allocates zeroed pages; optionally copies file bytes. | Protection bits, MAP_SHARED, object-backed mappings, robust overlap/fixed semantics and per-process maps.
+sys_munmap | Clears PTE entries. | Physical page release, range/overflow checks and mapping metadata.
+sys_brk | Expands global brk region. | Per-process heap and complete shrink/growth error semantics.
+sys_clock_gettime / nanosleep | Timer tick-derived time and hlt-based delay. | Distinct realtime/monotonic clocks, scheduler wakeups, interruption and resolution.
+sys_exit | Logs and halts forever. | Terminate current process, wake parent, preserve status, release resources.
+Component | Priority | Gap against the supplied nanokernel
+Linux ABI + libc runtime | P0 | Critical mismatch; current syscall ABI is FreeBSD-style; dynamic loader/runtime unsupported.
+ELF dynamic loading | P0 | Current loader only loads basic PT_LOAD segments and one image; no PT_INTERP/shared libraries/relocations/TLS/auxv.
+Real multi-process scheduler | P0 | Required for parent + server + four clients + shell; current kernel is effectively single task.
+Per-process address spaces | P0 | Required for fork isolation, exec and SysV shared mappings; current user_pd is global.
+Per-process fd/cwd state | P0 | Current fds and cwd are global; fork/exec cannot work correctly.
+Signals + waitpid + process groups | P0 | No usable process supervision, SIGINT/SIGTERM, kill(-pgid), wait WNOHANG.
+AF_UNIX stream sockets | P0 | Required for all X11 server/client communication.
+select + poll readiness | P0 | Required for central server and client loops; no readiness queue/event integration.
+Filesystem create/unlink/mode | P0 | Required for /tmp socket and lock path lifecycle.
+DRM/KMS + Intel GEM | P0 | No DRM node, no ioctl driver layer, no GEM/KMS object model.
+evdev | P0 | No /dev/input/eventN, event queue, Linux input ioctls or input_event data.
+PTY + controlling terminal | P0 for terminal | No PTY master/slave, devpts namespace, line discipline or TIOCS* support.
+System V shared memory | P1 | Required for MIT-SHM test and X server attach path.
+mmap / munmap / mprotect | P0/P1 | Current implementation incomplete; libc allocator and libraries/GEM/SHM depend on mapping support.
+Realtime + monotonic clock | P1 | Need two different clock semantics; current tick-based clock ignores ID and lacks epoch time.
+Credentials and permission model | P1 | Current UID/GID are constants; VFS access checks do not enforce permissions.
+PTY shell binary + boot modules | P0 for terminal | Must place compatible /bin/sh and /bin/xmicro modules in VFS; current module loader names files from boot metadata.
+Logging file I/O | P2 | Logs are optional and failures are tolerated; needs append/create support to actually write logs.
+Backend boundary | Native interface should provide | Linux-specific code to isolate
+Display backend | Query modes; allocate two scanout buffers; map buffer; submit present/flip; wait for completion; restore display. | libdrm KMS, libdrm_intel GEM, drmMode* calls, DRM event parsing.
+Input backend | Open input source; read normalized key/button/relative/absolute/wheel events. | /dev/input/eventN, struct input_event, EVIOCGBIT/EVIOCGABS.
+IPC transport | Local stream listener/connect/read/write and readiness. | AF_UNIX path sockets and Linux abstract socket.
+Shared image transport | Shared region create/attach/detach and server/client sharing. | SysV shmget/shmat/shmdt/shmctl; MIT-SHM implementation can be disabled or adapted initially.
+Terminal backend | Create PTY, open slave, set size, attach session and transfer bytes. | posix_openpt/grantpt/unlockpt/ptsname and TIOCSCTTY/TIOCSWINSZ.
+Process backend | Spawn process/image, wait/reap, signal, process group and environment. | fork/exec/waitpid/kill/setpgid/setsid and Linux signal ABI.
+Pragmatic first-desktop targetKeep the X11 wire protocol and bundled libX11micro. Replace only the OS backends first: use the kernel-provided framebuffer/scanout API for pixels, normalized input events for keyboard/mouse, and one native local IPC mechanism for client connections. Run one X server and one simple client before enabling four stress clients, PTY shell and MIT-SHM.
+Milestone | Test program / scenario | Pass criteria
+M1: ABI sanity | Static hello program calls write(), getpid(), clock_gettime(), brk/mmap and exit. | Correct return values/errors; no ABI collisions; exit returns control to kernel/parent.
+M2: VFS | Create /tmp/test, write/read/append, access, mkdir, unlink, chmod, relative/absolute paths. | Correct path resolution, flags, error codes, permissions and persistence for configured FS.
+M3: VM/ELF | Load one ELF; test writable/read-only/executable pages; allocate/free; trigger invalid access. | Loader honors segments and permissions; user fault terminates process instead of halting kernel.
+M4: scheduler/process | Fork 2-3 processes; parent waits WNOHANG; child exits; send signal to process and process group. | Independent address spaces/fds, reliable scheduling and correct wait status.
+M5: readiness | Use two local socket clients; test poll/select with data, idle timeout, HUP and EINTR. | No busy loop; wakeups not lost; timeout and partial-I/O semantics correct.
+M6: X11 transport | Start server listener; connect bundled libX11micro; complete setup handshake and exchange core requests. | X11 clients exchange request/reply/event streams with no protocol corruption.
+M7: display | Present color bars to native framebuffer/DRM; redraw damage; flip two buffers repeatedly. | Correct format/stride; no tearing if flip is promised; restore original mode on exit.
+M8: input | Inject/test key, button, rel and abs events. | Normalized events map correctly to X11 input; no event loss under load.
+M9: PTY | Start shell through PTY; test echo, backspace, Ctrl-C, resize, shell exit and hangup. | Correct session and foreground process behavior; no orphan shell.
+M10: SHM | Create a segment, map in two processes, verify visibility, detach, IPC_RMID. | Shared writes visible; detach/removal lifetime correct.
+M11: full Xmicro | Run server + one client, then all four clients, then shell and SHM tests. | Stable display/input/protocol; clean shutdown; no leaked fds, processes or GPU buffers.
+Entry | Current mapping | Status / implementation note
+1 | sys_exit | Implemented as global kernel halt, not process exit.
+3 | sys_read | Basic VFS/device read only.
+4 | sys_write | Basic console/file write only.
+5 | sys_open | Basic path lookup and simple create/truncate flags.
+6 | sys_close | Global fd slot clear.
+7 | ENOSYS | wait4 unavailable.
+9 | ENOSYS | No link operation.
+10 | ENOSYS | No unlink operation.
+12 | sys_chdir | One global cwd.
+17 | sys_brk | One global heap break.
+20 | sys_getpid | Returns constant 1.
+24 | sys_getuid | Returns constant 1000.
+25 | sys_geteuid | Returns constant 1000.
+33 | sys_access | Existence check, permissions ignored.
+39 | sys_getppid | Returns constant 0.
+43 | sys_getegid | Returns constant 1000.
+47 | sys_getgid | Returns constant 1000.
+53 | ENOSYS | Stub.
+54 | ENOTTY | ioctl unavailable.
+59 | execve-like load | Loads VFS node into current global address space; no real process-image lifecycle.
+60 | returns 0 | umask stub.
+73 | sys_munmap | Clears mappings, no physical reclamation visible.
+74 | returns 0 | mprotect stub; no permission change.
+164 | sys_uname | Returns FreeBSD-style identity strings.
+232 | sys_clock_gettime | Ignores clock id; uses ticks.
+240 | sys_nanosleep | Busy waits by hlt/tick loop.
+331 | sys_sched_yield | Returns immediately; no scheduler handoff.
+477 | sys_mmap | FreeBSD-style number; simple page mapping.
+478 | sys_lseek | FreeBSD-style number; global fd state.
+Source | Lines | Subject
+xmicro(9).c | 1-21 | Build command, operating mode, non-use of host X11/FreeType.
+xmicro(9).c | 24-60 | C/POSIX/Linux/DRM headers.
+xmicro(9).c | 62-94 | Log file creation and stdio.
+xmicro(9).c | 5745-5761 | Monotonic clock, allocation, environment.
+xmicro(9).c | 6734-6740 | Socket send and MSG_NOSIGNAL.
+xmicro(9).c | 6995-7043 | DRM connector/encoder/CRTC discovery.
+xmicro(9).c | 7050-7166 | DRM probe and initialization, two GEM buffers, tty graphics mode.
+xmicro(9).c | 7200-7270 | Poll DRM events and cleanup/restore.
+xmicro(9).c | 7300-7335 | Page flip, fallback modeset and DRM event handling.
+xmicro(9).c | 9134-9152 | Server-side System V shared memory attach/detach.
+xmicro(9).c | 9782-9807 | AF_UNIX pathname and abstract listeners.
+xmicro(9).c | 9892-9969 | Bundled X11 client socket connection and stream I/O.
+xmicro(9).c | 11129-11262 | PTY, shell fork/exec, terminal control and shutdown.
+xmicro(9).c | 11783-11849 | MIT-SHM regression test uses SysV SHM.
+xmicro(9).c | 12299-12393 | evdev enumeration, ioctls and event reads.
+xmicro(9).c | 12400-12544 | Server setup, event loop and cleanup.
+xmicro(9).c | 12552-12679 | Parent supervision, forked clients and process-group shutdown.
+nanokernel(2).c | 13-22 | Boot-info structure.
+nanokernel(2).c | 64-175 | Physical page allocator, paging and user-copy helpers.
+nanokernel(2).c | 178-285 | GDT/TSS/IDT/interrupt and timer basics.
+nanokernel(2).c | 288-414 | VFS nodes and initial /dev tree.
+nanokernel(2).c | 418-438 | Global fd table and kernel heap.
+nanokernel(2).c | 440-628 | read/write/open/close/lseek/access/chdir.
+nanokernel(2).c | 630-718 | mmap/munmap/brk/uname/clock/nanosleep.
+nanokernel(2).c | 719-837 | Identity stubs and ELF loader.
+nanokernel(2).c | 839-930 | Syscall dispatcher and syscall entry.
+nanokernel(2).c | 931-993 | Kernel startup and initial /bin/xmicro or /bin/init selection.
+Recommended next concrete engineering deliverableCreate a kernel-facing Xmicro porting header that defines five native interfaces—display, input, local IPC, process lifecycle and terminal—and then refactor only the corresponding xmicro backend sections to use those interfaces. This lets the kernel grow deliberately without pretending to implement Linux DRM, evdev and all of POSIX at once.

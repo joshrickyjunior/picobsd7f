@@ -1,0 +1,106 @@
+/* select/poll: report real readiness for sockets, PTYs, DRM and files */
+static int fd_readable(int fd){
+    if(fd<0||fd>=MAX_FDS||!fds[fd].used) return 0;
+    int si=sock_index(fd);
+    if(si>=0){
+        if(socks[si].listening && socks[si].aq_count>0) return 1;
+        return socks[si].rx_count>0;
+    }
+    int dev=fds[fd].dev;
+    if(dev>=PTY_DEV_MASTER && dev<PTY_DEV_MASTER+MAX_PTY) return ptys[dev-PTY_DEV_MASTER].out_count>0;
+    if(dev>=PTY_DEV_SLAVE && dev<PTY_DEV_SLAVE+MAX_PTY) return ptys[dev-PTY_DEV_SLAVE].in_count>0;
+    vfs_node_t *n=fds[fd].node;
+    if(!n) return 0;
+    if(n->type==VNODE_DEV){
+        if(n->dev==DEV_DRM) return pending_flip?1:0;
+        if(n->dev==DEV_ZERO||n->dev==DEV_RANDOM||n->dev==DEV_NULL) return 1;
+        return 0;
+    }
+    return 1; /* regular file: data or EOF */
+}
+static int fd_writable(int fd){
+    if(fd<0||fd>=MAX_FDS||!fds[fd].used) return 0;
+    int si=sock_index(fd);
+    if(si>=0) return socks[si].peer>=0; /* connected socket */
+    return 1;
+}
+static int fdset_get(const u8 *set,int fd){ return set ? ((set[fd>>3]>>(fd&7))&1) : 0; }
+static void fdset_put(u8 *set,int fd,int on){
+    if(!set) return;
+    if(on) set[fd>>3] |= (u8)(1<<(fd&7)); else set[fd>>3] &= (u8)~(1<<(fd&7));
+}
+static int sys_select(int nfds, void *readfds, void *writefds, void *exceptfds, void *timeout){
+    if(nfds<0) return -22;
+    if(nfds>MAX_FDS) nfds=MAX_FDS;
+    u8 *rp=readfds, *wp=writefds, *ep=exceptfds;
+    u8 r0[8],w0[8],e0[8];
+    memset(r0,0,8); memset(w0,0,8); memset(e0,0,8);
+    for(int i=0;i<nfds;i++){
+        if(rp && fdset_get(rp,i)) r0[i>>3] |= (u8)(1<<(i&7));
+        if(wp && fdset_get(wp,i)) w0[i>>3] |= (u8)(1<<(i&7));
+        if(ep && fdset_get(ep,i)) e0[i>>3] |= (u8)(1<<(i&7));
+    }
+    int has_tv=0; u64 wait_end=0;
+    if(timeout){
+        i64 *t=timeout;
+        u64 tw = (u64)(t[0]>0 ? t[0]*100 : 0) + (u64)(t[1]>0 ? t[1]/10000 : 0);
+        has_tv=1; wait_end=ticks+tw;
+    }
+    for(;;){
+        int n=0;
+        u8 rr[8],ww[8],ee[8];
+        memset(rr,0,8); memset(ww,0,8); memset(ee,0,8);
+        for(int i=0;i<nfds;i++){
+            if(fdset_get(r0,i) && fd_readable(i)){ fdset_put(rr,i,1); n++; }
+            if(fdset_get(w0,i) && fd_writable(i)){ fdset_put(ww,i,1); n++; }
+            if(fdset_get(e0,i)) n += 0; /* no exception sources yet */
+        }
+        if(n>0 || (has_tv && ticks>=wait_end)){
+            if(rp) memcpy(rp,rr,8);
+            if(wp) memcpy(wp,ww,8);
+            if(ep) memcpy(ep,ee,8);
+            if(timeout){ i64 *t=timeout; t[0]=0; t[1]=0; }
+            return n;
+        }
+        procs[cur_proc].state=2; schedule(); procs[cur_proc].state=0;
+    }
+}
+static int sys_pselect6(int nfds, void *readfds, void *writefds, void *exceptfds, const void *timeout, const void *sigmask){
+    return sys_select(nfds,readfds,writefds,exceptfds,(void*)timeout);
+}
+typedef struct { int fd; short events; short revents; } kpollfd_t;
+static int sys_poll(void *pfds, u64 nfds, int timeout){
+    if(nfds>64) nfds=64;
+    kpollfd_t *p=pfds;
+    int has_tv = (timeout>=0);
+    u64 wait_end = ticks + (timeout>0 ? (u64)((timeout+9)/10) : 0);
+    for(;;){
+        int n=0;
+        for(u64 i=0;i<nfds;i++){
+            short re=0;
+            int fd=p[i].fd;
+            if(fd>=0){
+                if(fd>=MAX_FDS||!fds[fd].used) re=0x20; /* POLLNVAL */
+                else {
+                    if((p[i].events & 0x1) && fd_readable(fd)) re |= 0x1; /* POLLIN */
+                    if((p[i].events & 0x4) && fd_writable(fd)) re |= 0x4; /* POLLOUT */
+                }
+            }
+            p[i].revents=re;
+            if(re) n++;
+        }
+        if(n>0 || timeout==0) return n;
+        if(has_tv && timeout>0 && ticks>=wait_end) return 0;
+        procs[cur_proc].state=2; schedule(); procs[cur_proc].state=0;
+    }
+}
+static int sys_ppoll(void *pfds, u64 nfds, const void *timeout, const void *sigmask){
+    (void)sigmask;
+    int ms=-1;
+    if(timeout){
+        const i64 *t=timeout;
+        i64 v = t[0]*1000 + t[1]/1000000;
+        ms = (int)(v<0?0:v);
+    }
+    return sys_poll(pfds,nfds,ms);
+}
